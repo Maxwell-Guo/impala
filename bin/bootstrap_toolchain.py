@@ -474,12 +474,14 @@ def get_toolchain_downloads():
   toolchain_packages += [ToolchainPackage(p) for p in
       ["avro", "binutils", "boost", "breakpad", "bzip2", "calloncehack", "cctz",
        "cloudflarezlib", "cmake", "crcutil", "curl", "flatbuffers", "gdb", "gflags",
-       "glog", "gperftools", "gtest", "jwt-cpp", "libev", "libunwind", "lz4", "mold",
+       "glog", "gperftools", "jwt-cpp", "libev", "libunwind", "lz4", "mold",
        "openldap", "orc", "protobuf", "python", "rapidjson", "re2", "snappy", "tpc-h",
        "tpc-ds", "zlib", "zstd"]]
   python3_package = ToolchainPackage(
       "python", explicit_version=os.environ.get("IMPALA_PYTHON3_VERSION"))
-  toolchain_packages += [python3_package]
+  gtest_package = ToolchainPackage(
+      "googletest", explicit_version=os.environ.get("IMPALA_GTEST_VERSION"))
+  toolchain_packages += [python3_package, gtest_package]
   toolchain_packages += get_unique_toolchain_downloads(
       ["thrift:cpp", "thrift:java", "thrift:py"])
   protobuf_package_clang = ToolchainPackage(
@@ -526,12 +528,17 @@ def get_hadoop_downloads():
   ranger = CdpComponent("ranger", archive_basename_tmpl="ranger-${version}-admin")
   use_override_hive = \
       "HIVE_VERSION_OVERRIDE" in os.environ and os.environ["HIVE_VERSION_OVERRIDE"] != ""
+  use_override_ranger = \
+      "RANGER_VERSION_OVERRIDE" in os.environ and \
+      os.environ["RANGER_VERSION_OVERRIDE"] != ""
   # If we are using a locally built Hive we do not have a need to pull hive as a
-  # dependency
+  # dependency. The same applies to Ranger.
   cluster_components.extend([hadoop, hbase, ozone])
   if not use_override_hive:
     cluster_components.extend([hive, hive_src])
-  cluster_components.extend([tez, ranger])
+  if not use_override_ranger:
+    cluster_components.extend([ranger])
+  cluster_components.extend([tez])
   return cluster_components
 
 

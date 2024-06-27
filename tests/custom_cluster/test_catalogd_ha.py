@@ -16,17 +16,28 @@
 # under the License.
 
 from __future__ import absolute_import, division, print_function
+import json
 import logging
 import re
+import requests
+import time
 
+from beeswaxd.BeeswaxService import QueryState
+from builtins import round
 from tests.common.custom_cluster_test_suite import CustomClusterTestSuite
 from tests.common.environ import build_flavor_timeout
-from tests.util.filesystem_utils import get_fs_path
+from tests.util.filesystem_utils import IS_S3, get_fs_path
 from time import sleep
 
 LOG = logging.getLogger('catalogd_ha_test')
 DEFAULT_STATESTORE_SERVICE_PORT = 24000
 DEFAULT_CATALOG_SERVICE_PORT = 26000
+SLOW_BUILD_SYNC_DDL_DELAY_S = 20
+SYNC_DDL_DELAY_S = build_flavor_timeout(
+    10, slow_build_timeout=SLOW_BUILD_SYNC_DDL_DELAY_S)
+# s3 can behave as a slow build.
+if IS_S3:
+  SYNC_DDL_DELAY_S = SLOW_BUILD_SYNC_DDL_DELAY_S
 
 
 class TestCatalogdHA(CustomClusterTestSuite):
@@ -34,6 +45,12 @@ class TestCatalogdHA(CustomClusterTestSuite):
   The cluster will be launched with two catalogd instances as Active-Passive HA pair.
   statestored and catalogds are started with starting flag FLAGS_enable_catalogd_ha
   as true. """
+
+  VARZ_URL = "http://localhost:{0}/varz"
+  CATALOG_HA_INFO_URL = "http://localhost:{0}/catalog_ha_info"
+  JSON_METRICS_URL = "http://localhost:{0}/jsonmetrics"
+
+  SS_TEST_PORT = ["25010"]
 
   def get_workload(self):
     return 'functional-query'
@@ -429,6 +446,51 @@ class TestCatalogdHA(CustomClusterTestSuite):
 
   @CustomClusterTestSuite.with_args(
     statestored_args="--use_subscriber_id_as_catalogd_priority=true",
+    catalogd_args="--debug_actions='catalogd_wait_sync_ddl_version_delay:SLEEP@{0}'"
+                  .format(SYNC_DDL_DELAY_S * 1000),
+    start_args="--enable_catalogd_ha")
+  def test_catalogd_failover_with_sync_ddl(self, unique_database):
+    """Tests for Catalog Service force fail-over when running DDL with SYNC_DDL
+    enabled."""
+    # Verify two catalogd instances are created with one as active.
+    catalogds = self.cluster.catalogds()
+    assert(len(catalogds) == 2)
+    catalogd_service_1 = catalogds[0].service
+    catalogd_service_2 = catalogds[1].service
+    assert(catalogd_service_1.get_metric_value("catalog-server.active-status"))
+    assert(not catalogd_service_2.get_metric_value("catalog-server.active-status"))
+
+    # Run DDL with SYNC_DDL enabled.
+    client = self.cluster.impalads[0].service.create_beeswax_client()
+    assert client is not None
+    try:
+      self.execute_query_expect_success(client, "set SYNC_DDL=1")
+      ddl_query = "CREATE TABLE {database}.failover_sync_ddl (c int)"
+      handle = client.execute_async(ddl_query.format(database=unique_database))
+
+      # Restart standby catalogd with force_catalogd_active as true.
+      start_s = time.time()
+      catalogds[1].kill()
+      catalogds[1].start(wait_until_ready=True,
+                         additional_args="--force_catalogd_active=true")
+      # Wait until original active catalogd becomes in-active.
+      catalogd_service_1 = catalogds[0].service
+      catalogd_service_1.wait_for_metric_value(
+          "catalog-server.active-status", expected_value=False, timeout=15)
+      assert(not catalogd_service_1.get_metric_value("catalog-server.active-status"))
+      elapsed_s = time.time() - start_s
+      assert elapsed_s < SYNC_DDL_DELAY_S, \
+          "Catalogd failover took %s seconds to complete" % (elapsed_s)
+      LOG.info("Catalogd failover took %s seconds to complete" % round(elapsed_s, 1))
+
+      # Verify that the query is failed due to the Catalogd HA fail-over.
+      self.wait_for_state(
+          handle, QueryState.EXCEPTION, SYNC_DDL_DELAY_S * 2 + 10, client=client)
+    finally:
+      client.close()
+
+  @CustomClusterTestSuite.with_args(
+    statestored_args="--use_subscriber_id_as_catalogd_priority=true",
     catalogd_args="--catalogd_ha_reset_metadata_on_failover=true",
     start_args="--enable_catalogd_ha")
   def test_metadata_after_failover(self, unique_database):
@@ -461,3 +523,36 @@ class TestCatalogdHA(CustomClusterTestSuite):
 
     self.execute_query_expect_success(
         self.client, "select %s.identity_tmp(10)" % unique_database)
+
+  def test_page_with_disable_ha(self):
+    self.__test_catalog_ha_info_page()
+
+  @CustomClusterTestSuite.with_args(start_args="--enable_catalogd_ha")
+  def test_page_with_enable_ha(self):
+    self.__test_catalog_ha_info_page()
+
+  def __test_catalog_ha_info_page(self):
+    for port in self.SS_TEST_PORT:
+      response = requests.get(self.VARZ_URL.format(port) + "?json")
+      assert response.status_code == requests.codes.ok
+      varz_json = json.loads(response.text)
+      ha_flags = [e for e in varz_json["flags"]
+              if e["name"] == "enable_catalogd_ha"]
+      assert len(ha_flags) == 1
+      assert ha_flags[0]["default"] == "false"
+
+      # High availability for the Catalog is enabled.
+      if ha_flags[0]["current"] == "true":
+        url = self.JSON_METRICS_URL.format(port) + "?json"
+        metrics = json.loads(requests.get(url).text)
+        if metrics["statestore.active-status"]:
+          url = self.CATALOG_HA_INFO_URL.format(port) + "?json"
+          catalog_ha_info = json.loads(requests.get(url).text)
+          assert catalog_ha_info["active_catalogd_address"]\
+                 == metrics["statestore.active-catalogd-address"]
+        else:
+          reponse = requests.get(self.CATALOG_HA_INFO_URL.format(port)).text
+          assert reponse.__contains__("The current statestored is inactive.")
+      else:
+        page = requests.get(self.CATALOG_HA_INFO_URL.format(port))
+        assert page.status_code == requests.codes.not_found
